@@ -1,9 +1,12 @@
 import streamlit as st
 
 import dados
+import favoritos as fav
 
 NOMES_COLUNAS = {
+    "favorito": "⭐",
     "nome": "Modelo",
+    "marca": "Marca",
     "ano": "Ano",
     "preco": "Preço (₹)",
     "faixa_preco": "Faixa de preço",
@@ -26,6 +29,10 @@ def formatar(valor, sufixo=""):
     return f"{valor:,.0f}{sufixo}".replace(",", ".")
 
 
+def descrever_carro(carro):
+    return f"{carro['nome']} ({carro['ano']:.0f}) - {formatar(carro['preco'], ' ₹')}"
+
+
 def mostrar_metricas(carros):
     metricas = dados.calcular_metricas(carros)
 
@@ -37,16 +44,27 @@ def mostrar_metricas(carros):
     col4, col5, col6 = st.columns(3)
     col4.metric("Km médio", formatar(metricas["km_medio"], " km"))
     col5.metric("Ano médio", f"{metricas['ano_medio']:.0f}" if metricas["ano_medio"] else "—")
-    col6.metric("Combustível mais comum", metricas["combustivel_mais_comum"] or "—")
+    if metricas["combustivel_mais_comum"]:
+        porcentagem = f"{metricas['percentual_mais_comum']:.0f}% dos carros"
+        col6.metric("Combustível mais comum", metricas["combustivel_mais_comum"], porcentagem, delta_color="off")
+    else:
+        col6.metric("Combustível mais comum", "—")
 
 
-def montar_tabela(carros):
-    """Troca os nomes das colunas pelos nomes legíveis."""
+def montar_tabela(carros, favoritos):
+    """Troca os nomes das colunas pelos nomes legíveis e marca os favoritos."""
     linhas = []
     for carro in carros:
+        # copia pra não mexer no carro original (ele é usado nas métricas e filtros)
+        carro_exibicao = carro.copy()
+        if carro["id"] in favoritos:
+            carro_exibicao.update({"favorito": favoritos[carro["id"]].estrelas()})
+        else:
+            carro_exibicao.update({"favorito": ""})
+
         linha = {}
         for campo, nome_legivel in NOMES_COLUNAS.items():
-            linha[nome_legivel] = carro[campo]
+            linha[nome_legivel] = carro_exibicao[campo]
         linhas.append(linha)
     return linhas
 
@@ -94,6 +112,115 @@ def mostrar_formulario(carros):
                 st.rerun()
 
 
+def mostrar_filtros(carros, favoritos):
+    """Busca, filtros e ordenação. Devolve a lista já filtrada e ordenada."""
+    col_busca, col_filtro = st.columns([2, 1])
+    termo = col_busca.text_input("Buscar pelo modelo", placeholder="Ex.: swift, honda, i20...")
+    opcoes = ["Todos"] + dados.listar_categorias(carros, "combustivel")
+    combustivel = col_filtro.selectbox("Combustível", opcoes)
+
+    ano_min, ano_max = dados.menor_e_maior(carros, "ano")
+    ano_min, ano_max = int(ano_min), int(ano_max)
+
+    col_ano, col_ordem, col_sentido, col_fav = st.columns([2, 1, 1, 1])
+    if ano_min < ano_max:
+        anos = col_ano.slider("Ano do carro", ano_min, ano_max, (ano_min, ano_max))
+    else:
+        anos = (ano_min, ano_max)
+
+    ordenar_por = col_ordem.selectbox("Ordenar por", list(dados.CAMPOS_ORDENACAO.keys()))
+    sentido = col_sentido.radio("Sentido", ["Crescente", "Decrescente"], horizontal=True)
+    so_favoritos = col_fav.checkbox("Só favoritos ⭐")
+
+    resultado = dados.buscar_e_filtrar(carros, termo, combustivel)
+    resultado = dados.filtrar_por_intervalo(resultado, "ano", anos[0], anos[1])
+    if so_favoritos:
+        resultado = dados.filtrar_favoritos(resultado, favoritos)
+
+    campo = dados.CAMPOS_ORDENACAO[ordenar_por]
+    resultado = dados.ordenar_carros(resultado, campo, sentido == "Decrescente")
+    return resultado
+
+
+def mostrar_favoritos(carros, resultado, favoritos):
+    """Parte dos favoritos: adicionar, ver, editar e remover."""
+    # pra achar o carro pelo id
+    carros_por_id = {}
+    for carro in carros:
+        carros_por_id[carro["id"]] = carro
+
+    st.subheader(f"⭐ Favoritos ({len(favoritos)})")
+
+    with st.expander("Adicionar carro aos favoritos", expanded=len(favoritos) == 0):
+        candidatos = [carro for carro in resultado if carro["id"] not in favoritos]
+        if not candidatos:
+            st.info("Todos os carros da busca atual já estão nos favoritos.")
+        else:
+            st.caption("A lista usa a busca e os filtros lá de cima.")
+            with st.form("form_novo_favorito", clear_on_submit=True):
+                id_escolhido = st.selectbox(
+                    "Carro",
+                    [carro["id"] for carro in candidatos],
+                    format_func=lambda id_carro: descrever_carro(carros_por_id[id_carro]),
+                )
+                nota = st.slider("Nota", 1, 5, 3)
+                comentario = st.text_input("Comentário (opcional)")
+                if st.form_submit_button("Favoritar"):
+                    fav.adicionar_favorito(favoritos, carros_por_id[id_escolhido], nota, comentario)
+                    st.success("Carro adicionado aos favoritos!")
+                    st.rerun()
+
+    if not favoritos:
+        st.write("Você ainda não tem favoritos.")
+        return
+
+    # maior nota primeiro
+    lista = sorted(favoritos.values(), key=lambda favorito: favorito.nota, reverse=True)
+    for favorito in lista:
+        with st.expander(str(favorito)):
+            carro = carros_por_id.get(favorito.id_carro)
+            if carro:
+                st.write(f"Ano {carro['ano']:.0f} | {formatar(carro['preco'], ' ₹')} | {formatar(carro['km_rodados'], ' km')} | {carro['combustivel']} | {carro['transmissao']}")
+            with st.form(f"form_editar_{favorito.id_carro}"):
+                nova_nota = st.slider("Nota", 1, 5, favorito.nota)
+                novo_comentario = st.text_input("Comentário", favorito.comentario)
+                col_salvar, col_remover = st.columns(2)
+                salvar = col_salvar.form_submit_button("Salvar alterações")
+                remover = col_remover.form_submit_button("Remover dos favoritos")
+
+            if salvar:
+                fav.atualizar_favorito(favoritos, favorito.id_carro, nova_nota, novo_comentario)
+                st.rerun()
+            if remover:
+                fav.remover_favorito(favoritos, favorito.id_carro)
+                st.rerun()
+
+
+def juntar_marcas(marcas):
+    if len(marcas) == 0:
+        return "nenhuma"
+    return ", ".join(sorted(marcas))
+
+
+def mostrar_comparacao_marcas(carros):
+    st.subheader("Comparar marcas por combustível")
+    combustiveis = dados.listar_categorias(carros, "combustivel")
+    if len(combustiveis) < 2:
+        st.info("É preciso ter pelo menos dois combustíveis para comparar.")
+        return
+
+    col_a, col_b = st.columns(2)
+    comb_a = col_a.selectbox("Combustível A", combustiveis, index=0)
+    comb_b = col_b.selectbox("Combustível B", combustiveis, index=1)
+
+    em_comum, so_no_a, so_no_b, todas = dados.comparar_marcas(carros, comb_a, comb_b)
+
+    st.write(f"Marcas que têm {comb_a} e {comb_b}: {juntar_marcas(em_comum)}")
+    st.write(f"Só {comb_a}: {juntar_marcas(so_no_a)}")
+    st.write(f"Só {comb_b}: {juntar_marcas(so_no_b)}")
+    st.write(f"Total de marcas somando os dois: {len(todas)}")
+
+
 def main():
     st.set_page_config(page_title="Carros usados na Índia", layout="wide")
     st.title("🚗 Carros usados na Índia")
@@ -104,24 +231,25 @@ def main():
         st.error("Não foi possível carregar os dados. Confira o arquivo carros-usados.csv.")
         return
 
+    # lê os favoritos do arquivo
+    favoritos = fav.ler_favoritos()
+
     mostrar_formulario(carros)
 
     st.subheader("Métricas")
     mostrar_metricas(carros)
 
     st.subheader("Carros")
-    col_busca, col_filtro = st.columns([2, 1])
-    termo = col_busca.text_input("Buscar pelo modelo", placeholder="Ex.: swift, honda, i20...")
-    opcoes = ["Todos"] + dados.listar_categorias(carros, "combustivel")
-    combustivel = col_filtro.selectbox("Combustível", opcoes)
-
-    resultado = dados.buscar_e_filtrar(carros, termo, combustivel)
+    resultado = mostrar_filtros(carros, favoritos)
     st.write(f"{len(resultado)} de {len(carros)} carros")
 
     if len(resultado) == 0:
         st.warning("Nenhum carro encontrado para essa busca e esse filtro.")
     else:
-        st.dataframe(montar_tabela(resultado), hide_index=True)
+        st.dataframe(montar_tabela(resultado, favoritos), hide_index=True)
+
+    mostrar_favoritos(carros, resultado, favoritos)
+    mostrar_comparacao_marcas(carros)
 
 
 if __name__ == "__main__":
